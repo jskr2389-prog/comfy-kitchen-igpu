@@ -1,4 +1,4 @@
-name: Build RX 6900 XT wheel (experimental Attention)
+name: Build gfx1030 FlashAttention forward test (Windows)
 
 on:
   workflow_dispatch:
@@ -9,138 +9,89 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 60
-    env:
-      COMFY_KITCHEN_BUILD_HIP: "1"
-      COMFY_HIP_ARCHS: gfx1030
-      CMAKE_BUILD_PARALLEL_LEVEL: "2"
-
+    timeout-minutes: 50
     steps:
-      - name: Check out upstream release 0.2.45
+      - name: Check out pinned FlashAttention RDNA2 source
         uses: actions/checkout@v4
         with:
-          repository: LuXuxue/comfy-kitchen-igpu
-          ref: a415f2255f0895fef801ec28767a4db1452ca1e8
+          repository: 2kiss/flash-attention-rdna2
+          ref: 28ff81534f33d8ee6a7f8702f079d053130ceef5
           persist-credentials: false
-
-      - name: Set up Python 3.12.10
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12.10"
+          python-version: '3.12.10'
           architecture: x64
-
-      - name: Add experimental tile dispatch (preserve baseline)
+      - name: Install ROCm SDK 10.0.0
         shell: pwsh
         run: |
-          @'
-          from pathlib import Path
-
-          p = Path("comfy_kitchen/backends/hip/sage_attention/sage_attn_gfx103x.hip")
-          s = p.read_text(encoding="utf-8")
-          anchor = "    constexpr int BM = 128;\n"
-          replacement = r'''    constexpr int BM = 128;
-
-              // Experimental dispatch: restrict new configurations to packed-Q,
-              // non-causal, unmasked D128 FP16 attention. Baseline stays untouched.
-              if constexpr (!CAUSAL) {
-                  if (head_dim == 128 && !inq && !out_bf &&
-                      c.mask_mode == sageattn_gfx10::MaskMode::kNone) {
-                      static const std::string variant = []() {
-                          const char* raw = std::getenv("CK_GFX1030_ATTN_VARIANT");
-                          std::string v = raw ? raw : "baseline";
-                          if (v != "baseline" && v != "bn32" && v != "tm4" &&
-                              v != "tm16" && v != "bm64") {
-                              throw std::runtime_error("Unknown CK_GFX1030_ATTN_VARIANT: " + v);
-                          }
-                          std::fprintf(stderr, "[ck-gfx1030-experiment] Attention variant: %s\n", v.c_str());
-                          return v;
-                      }();
-                      if (variant == "bn32") {
-                          launch_attn<128, false, 32, 128, 8, __half, false,
-                                      sageattn_gfx10::MaskMode::kNone, 0>(c);
-                          return;
-                      }
-                      if (variant == "tm4") {
-                          launch_attn<128, false, 16, 128, 4, __half, false,
-                                      sageattn_gfx10::MaskMode::kNone, 0>(c);
-                          return;
-                      }
-                      if (variant == "tm16") {
-                          launch_attn<128, false, 16, 128, 16, __half, false,
-                                      sageattn_gfx10::MaskMode::kNone, 0>(c);
-                          return;
-                      }
-                      if (variant == "bm64") {
-                          AttnLaunchCtx adjusted = c;
-                          adjusted.block = dim3(64);
-                          adjusted.grid.x = static_cast<unsigned>((c.ops.qo_len + 63) / 64);
-                          launch_attn<128, false, 16, 64, 8, __half, false,
-                                      sageattn_gfx10::MaskMode::kNone, 0>(adjusted);
-                          return;
-                      }
-                  }
-              }
-          '''
-          include = "#include <cstdlib>"
-          assert s.count(anchor) == 1, "Unexpected upstream launch dispatcher"
-          assert s.count(include) == 1, "Unexpected upstream includes"
-          s = s.replace(anchor, replacement, 1).replace(include, include + "\n#include <cstdio>", 1)
-          p.write_text(s, encoding="utf-8")
-          print("Added experimental D128 FP16 variants: baseline, bn32, tm4, tm16, bm64")
-          '@ | python -
+          $ErrorActionPreference = 'Stop'
+          python -m pip install setuptools wheel packaging
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Install build tools
-        shell: pwsh
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install setuptools wheel "nanobind>=2.0.0" ninja "cmake==3.27.9" packaging
-
-      - name: Install ROCm 10.0.0 SDK for gfx1030
-        shell: pwsh
-        run: |
-          python -m pip install --no-build-isolation --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm==10.0.0" "rocm-bootstrap==0.3.0" "rocm-sdk-core==10.0.0" "rocm-sdk-devel==10.0.0" "rocm-sdk-libraries==10.0.0" "rocm-sdk-device-gfx1030==10.0.0"
+          python -m pip install --no-build-isolation --index-url https://stable.repo.amd.com/rocm/whl-next/ 'rocm==10.0.0' 'rocm-bootstrap==0.3.0' 'rocm-sdk-core==10.0.0' 'rocm-sdk-devel==10.0.0' 'rocm-sdk-libraries==10.0.0' 'rocm-sdk-device-gfx1030==10.0.0'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rocm-sdk init
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m rocm_sdk path --root
-
-      - name: Build HIP-only wheel
+      - name: Build isolated FP16 NHD forward DLL
         shell: pwsh
         run: |
-          python setup.py bdist_wheel --no-cuda --hip
-
-      - name: Verify gfx1030 code objects in the wheel
+          $ErrorActionPreference = 'Stop'
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC not found' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          & cmd.exe /c ('call "' + $vcvars + '" >nul && set') | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'MSVC environment setup failed' }
+          @'
+          // Isolated C ABI for testing the Apache-2.0 upstream forward kernel.
+          // Upstream: 2kiss/flash-attention-rdna2 @ 28ff81534f33d8ee6a7f8702f079d053130ceef5.
+          // Only contiguous NHD, batch=1, FP16, D=128, equal heads, no masking.
+          #include "fa_forward.hip"
+          extern "C" __declspec(dllexport) int fable_forward_fp16_nhd(
+              const void* q, const void* k, const void* v, void* o,
+              int sq, int sk, int heads, float scale, void* stream) {
+              if (!q || !k || !v || !o || sq <= 0 || sk <= 0 || heads <= 0 || heads > 64)
+                  return static_cast<int>(hipErrorInvalidValue);
+              FwdParams p{};
+              p.Q=q; p.K=k; p.V=v; p.O=o; p.LSE=nullptr;
+              p.sQ=Strides{(long long)sq*heads*128,128,(long long)heads*128};
+              p.sK=p.sV=Strides{(long long)sk*heads*128,128,(long long)heads*128};
+              p.sO=p.sQ;
+              p.SQ=sq; p.SK=sk; p.HD=128; p.NH=heads; p.gqa=1;
+              p.scale=scale; p.win_left=-1; p.win_right=-1; p.batch=1;
+              fa_forward_launch(p,FA_F16,reinterpret_cast<hipStream_t>(stream));
+              return static_cast<int>(hipGetLastError());
+          }
+          '@ | Set-Content kernels/fable_forward_bridge.hip -Encoding utf8
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Get-Command hipcc
+          hipcc --offload-arch=gfx1030 -O3 -ffast-math -std=c++17 -shared kernels/fable_forward_bridge.hip -o dist/fable_forward_gfx1030.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path dist/fable_forward_gfx1030.dll)) { throw 'Missing DLL' }
+          Copy-Item LICENSE dist/LICENSE
+          Copy-Item README.md dist/UPSTREAM_README.md
+          Copy-Item kernels/fable_forward_bridge.hip,kernels/fa_forward.hip,kernels/fa_common.hpp dist/
+      - name: Verify target and exported symbol
         shell: pwsh
         run: |
           @'
-          import hashlib
-          import re
-          import zipfile
           from pathlib import Path
-
-          wheels = list(Path("dist").glob("*.whl"))
-          assert len(wheels) == 1, f"Expected one wheel, found: {wheels}"
-          wheel = wheels[0]
-          assert wheel.name.endswith("-cp312-abi3-win_amd64.whl"), wheel.name
-          with zipfile.ZipFile(wheel) as z:
-              hip = [n for n in z.namelist() if n.startswith("comfy_kitchen/backends/hip/") and n.endswith(".pyd")]
-              assert hip, "Missing HIP extension"
-              targets = set()
-              for n in hip:
-                  targets.update(re.findall(rb"amdgcn-amd-amdhsa--gfx[0-9a-z]+", z.read(n)))
-              print("HIP targets:", sorted(x.decode() for x in targets))
-              assert b"amdgcn-amd-amdhsa--gfx1030" in targets, "gfx1030 code object not found"
-              assert any(b"[ck-gfx1030-experiment]" in z.read(n) for n in hip), "Experimental dispatch missing"
-          print("Wheel:", wheel.name)
-          print("SHA256:", hashlib.sha256(wheel.read_bytes()).hexdigest())
+          import hashlib, re
+          p = Path('dist/fable_forward_gfx1030.dll')
+          data = p.read_bytes()
+          assert data[:2] == b'MZ'
+          targets = set(re.findall(rb'amdgcn-amd-amdhsa--gfx[0-9a-z]+', data))
+          print('Targets:', sorted(targets))
+          assert b'amdgcn-amd-amdhsa--gfx1030' in targets
+          assert b'fable_forward_fp16_nhd' in data
+          print('SHA256:', hashlib.sha256(data).hexdigest())
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Upload wheel
+      - name: Upload test DLL and source attribution
         uses: actions/upload-artifact@v4
         with:
-          name: comfy-kitchen-0.2.45-gfx1030-attn-experimental-rocm10-windows
-          path: dist/*.whl
-          if-no-files-found: error
+          name: fable-forward-gfx1030-rocm10-windows
+          path: dist/
           retention-days: 7
