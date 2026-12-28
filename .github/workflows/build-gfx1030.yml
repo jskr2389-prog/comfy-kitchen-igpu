@@ -1,4 +1,4 @@
-name: Build RX 6900 XT wheel
+name: Build RX 6900 XT wheel (experimental Attention)
 
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: LuXuxue/comfy-kitchen-igpu
-          ref: "0.2.45"
+          ref: a415f2255f0895fef801ec28767a4db1452ca1e8
           persist-credentials: false
 
       - name: Set up Python 3.12.10
@@ -28,6 +28,67 @@ jobs:
         with:
           python-version: "3.12.10"
           architecture: x64
+
+      - name: Add experimental tile dispatch (preserve baseline)
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+
+          p = Path("comfy_kitchen/backends/hip/sage_attention/sage_attn_gfx103x.hip")
+          s = p.read_text(encoding="utf-8")
+          anchor = "    constexpr int BM = 128;\n"
+          replacement = r'''    constexpr int BM = 128;
+
+              // Experimental dispatch: restrict new configurations to packed-Q,
+              // non-causal, unmasked D128 FP16 attention. Baseline stays untouched.
+              if constexpr (!CAUSAL) {
+                  if (head_dim == 128 && !inq && !out_bf &&
+                      c.mask_mode == sageattn_gfx10::MaskMode::kNone) {
+                      static const std::string variant = []() {
+                          const char* raw = std::getenv("CK_GFX1030_ATTN_VARIANT");
+                          std::string v = raw ? raw : "baseline";
+                          if (v != "baseline" && v != "bn32" && v != "tm4" &&
+                              v != "tm16" && v != "bm64") {
+                              throw std::runtime_error("Unknown CK_GFX1030_ATTN_VARIANT: " + v);
+                          }
+                          std::fprintf(stderr, "[ck-gfx1030-experiment] Attention variant: %s\n", v.c_str());
+                          return v;
+                      }();
+                      if (variant == "bn32") {
+                          launch_attn<128, false, 32, 128, 8, __half, false,
+                                      sageattn_gfx10::MaskMode::kNone, 0>(c);
+                          return;
+                      }
+                      if (variant == "tm4") {
+                          launch_attn<128, false, 16, 128, 4, __half, false,
+                                      sageattn_gfx10::MaskMode::kNone, 0>(c);
+                          return;
+                      }
+                      if (variant == "tm16") {
+                          launch_attn<128, false, 16, 128, 16, __half, false,
+                                      sageattn_gfx10::MaskMode::kNone, 0>(c);
+                          return;
+                      }
+                      if (variant == "bm64") {
+                          AttnLaunchCtx adjusted = c;
+                          adjusted.block = dim3(64);
+                          adjusted.grid.x = static_cast<unsigned>((c.ops.qo_len + 63) / 64);
+                          launch_attn<128, false, 16, 64, 8, __half, false,
+                                      sageattn_gfx10::MaskMode::kNone, 0>(adjusted);
+                          return;
+                      }
+                  }
+              }
+          '''
+          include = "#include <cstdlib>"
+          assert s.count(anchor) == 1, "Unexpected upstream launch dispatcher"
+          assert s.count(include) == 1, "Unexpected upstream includes"
+          s = s.replace(anchor, replacement, 1).replace(include, include + "\n#include <cstdio>", 1)
+          p.write_text(s, encoding="utf-8")
+          print("Added experimental D128 FP16 variants: baseline, bn32, tm4, tm16, bm64")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install build tools
         shell: pwsh
@@ -70,6 +131,7 @@ jobs:
                   targets.update(re.findall(rb"amdgcn-amd-amdhsa--gfx[0-9a-z]+", z.read(n)))
               print("HIP targets:", sorted(x.decode() for x in targets))
               assert b"amdgcn-amd-amdhsa--gfx1030" in targets, "gfx1030 code object not found"
+              assert any(b"[ck-gfx1030-experiment]" in z.read(n) for n in hip), "Experimental dispatch missing"
           print("Wheel:", wheel.name)
           print("SHA256:", hashlib.sha256(wheel.read_bytes()).hexdigest())
           '@ | python -
@@ -78,7 +140,7 @@ jobs:
       - name: Upload wheel
         uses: actions/upload-artifact@v4
         with:
-          name: comfy-kitchen-0.2.45-gfx1030-rocm10.0.0-windows
+          name: comfy-kitchen-0.2.45-gfx1030-attn-experimental-rocm10-windows
           path: dist/*.whl
           if-no-files-found: error
           retention-days: 7
