@@ -47,7 +47,7 @@ jobs:
       - name: Build HIP-only wheel
         shell: pwsh
         run: |
-          python setup.py bdist_wheel --no-cuda --hip --hip-archs=gfx1030
+          python setup.py bdist_wheel --no-cuda --hip
 
       - name: Verify gfx1030 code objects in the wheel
         shell: pwsh
