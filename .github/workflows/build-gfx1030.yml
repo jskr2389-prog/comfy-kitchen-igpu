@@ -1,0 +1,84 @@
+name: Build RX 6900 XT wheel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      COMFY_KITCHEN_BUILD_HIP: "1"
+      COMFY_HIP_ARCHS: gfx1030
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+
+    steps:
+      - name: Check out upstream release 0.2.45
+        uses: actions/checkout@v4
+        with:
+          repository: LuXuxue/comfy-kitchen-igpu
+          ref: "0.2.45"
+          persist-credentials: false
+
+      - name: Set up Python 3.12.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.10"
+          architecture: x64
+
+      - name: Install build tools
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install setuptools wheel "nanobind>=2.0.0" ninja "cmake==3.27.9" packaging
+
+      - name: Install ROCm 10.0.0 SDK for gfx1030
+        shell: pwsh
+        run: |
+          python -m pip install --no-build-isolation --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm==10.0.0" "rocm-bootstrap==0.3.0" "rocm-sdk-core==10.0.0" "rocm-sdk-devel==10.0.0" "rocm-sdk-libraries==10.0.0" "rocm-sdk-device-gfx1030==10.0.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rocm-sdk init
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m rocm_sdk path --root
+
+      - name: Build HIP-only wheel
+        shell: pwsh
+        run: |
+          python setup.py bdist_wheel --no-cuda --hip --hip-archs=gfx1030
+
+      - name: Verify gfx1030 code objects in the wheel
+        shell: pwsh
+        run: |
+          @'
+          import hashlib
+          import re
+          import zipfile
+          from pathlib import Path
+
+          wheels = list(Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected one wheel, found: {wheels}"
+          wheel = wheels[0]
+          assert wheel.name.endswith("-cp312-abi3-win_amd64.whl"), wheel.name
+          with zipfile.ZipFile(wheel) as z:
+              hip = [n for n in z.namelist() if n.startswith("comfy_kitchen/backends/hip/") and n.endswith(".pyd")]
+              assert hip, "Missing HIP extension"
+              targets = set()
+              for n in hip:
+                  targets.update(re.findall(rb"amdgcn-amd-amdhsa--gfx[0-9a-z]+", z.read(n)))
+              print("HIP targets:", sorted(x.decode() for x in targets))
+              assert b"amdgcn-amd-amdhsa--gfx1030" in targets, "gfx1030 code object not found"
+          print("Wheel:", wheel.name)
+          print("SHA256:", hashlib.sha256(wheel.read_bytes()).hexdigest())
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: comfy-kitchen-0.2.45-gfx1030-rocm10.0.0-windows
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
