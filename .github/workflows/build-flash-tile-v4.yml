@@ -1,0 +1,252 @@
+name: Build gfx1030 FlashAttention tile sweep v4 (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [gfx1030-flash-tile-v4]
+    paths: ['.github/workflows/build-flash-tile-v4.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 50
+    steps:
+      - name: Check out pinned FlashAttention RDNA2 source
+        uses: actions/checkout@v4
+        with:
+          repository: 2kiss/flash-attention-rdna2
+          ref: 28ff81534f33d8ee6a7f8702f079d053130ceef5
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - name: Install ROCm SDK 10.0.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install setuptools wheel packaging
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --no-build-isolation --index-url https://stable.repo.amd.com/rocm/whl-next/ 'rocm==10.0.0' 'rocm-bootstrap==0.3.0' 'rocm-sdk-core==10.0.0' 'rocm-sdk-devel==10.0.0' 'rocm-sdk-libraries==10.0.0' 'rocm-sdk-device-gfx1030==10.0.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rocm-sdk init
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m rocm_sdk path --root
+      - name: Build all five dense FP16 tile variants
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC not found' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          & cmd.exe /c ('call "' + $vcvars + '" >nul && set') | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @'
+          // Experimental dense FP16 tile sweep for gfx1030, HD=128, equal head counts.
+          // Apache-2.0 upstream: 2kiss/flash-attention-rdna2 @ 28ff81534f33d8ee6a7f8702f079d053130ceef5.
+          // No approximation added; only the Q/KV tile dimensions change.
+          #include "fa_forward.hip"
+          #include <cmath>
+          
+          template<int BR,int BC>
+          static void run_tile(FwdParams& p, hipStream_t st) {
+              static_assert(BR % 16 == 0 && BC % 32 == 0 && BR <= 128);
+              static_assert(2*128*(BR + 2*BC) <= 65536);
+              dim3 grid((p.SQ+BR-1)/BR,p.NH,p.batch);
+              fa_forward_k<DT_F16,128,BR,BC,1,false,false><<<grid,256,0,st>>>(p);
+          }
+          static Strides dense_strides(int s,int h,int d,int layout) {
+              const long long b=(long long)s*h*d;
+              return layout==0 ? Strides{b,d,(long long)h*d} : Strides{b,(long long)s*d,d};
+          }
+          static bool aligned16(const void* p) {
+              return p && (reinterpret_cast<unsigned long long>(p)&15ULL)==0;
+          }
+          extern "C" __declspec(dllexport) int fable_forward_fp16_tile_v4(
+              const void* q,const void* k,const void* v,void* o,
+              int sq,int sk,int hq,int hk,int hd,int batch,
+              int q_layout,int k_layout,int v_layout,int o_layout,
+              float scale,void* stream,int variant) {
+              if (!aligned16(q)||!aligned16(k)||!aligned16(v)||!aligned16(o) ||
+                  sq<=0||sk<=0||sq>131072||sk>131072||hq<=0||hq>128||hk!=hq||
+                  hd!=128||batch<=0||batch>64||!(scale>0.0f)||!std::isfinite(scale)||
+                  q_layout<0||q_layout>1||k_layout<0||k_layout>1||
+                  v_layout<0||v_layout>1||o_layout<0||o_layout>1||variant<0||variant>4)
+                  return static_cast<int>(hipErrorInvalidValue);
+              FwdParams p{};
+              p.Q=q;p.K=k;p.V=v;p.O=o;p.LSE=nullptr;
+              p.sQ=dense_strides(sq,hq,hd,q_layout);
+              p.sK=dense_strides(sk,hk,hd,k_layout);
+              p.sV=dense_strides(sk,hk,hd,v_layout);
+              p.sO=dense_strides(sq,hq,hd,o_layout);
+              p.SQ=sq;p.SK=sk;p.HD=hd;p.NH=hq;p.gqa=1;p.batch=batch;
+              p.scale=scale;p.sc_q=1.0f;p.sc_k=1.0f;p.sc_v=1.0f;p.win_left=-1;p.win_right=-1;
+              auto st=reinterpret_cast<hipStream_t>(stream);
+              switch(variant) {
+                  case 0: run_tile<128,64>(p,st); break;
+                  case 1: run_tile<96,64>(p,st); break;
+                  case 2: run_tile<64,96>(p,st); break;
+                  case 3: run_tile<64,64>(p,st); break;
+                  case 4: run_tile<64,32>(p,st); break;
+              }
+              return static_cast<int>(hipGetLastError());
+          }
+          '@ | Set-Content kernels/fable_forward_tile_bridge.hip -Encoding utf8
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Get-Command hipcc
+          hipcc --offload-arch=gfx1030 -O3 -ffast-math -std=c++17 -shared kernels/fable_forward_tile_bridge.hip -o dist/fable_forward_gfx1030_tile_v4.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path dist/fable_forward_gfx1030_tile_v4.dll)) { throw 'Missing DLL' }
+          Copy-Item LICENSE dist/LICENSE
+          Copy-Item README.md dist/UPSTREAM_README.md
+          Copy-Item kernels/fable_forward_tile_bridge.hip,kernels/fa_forward.hip,kernels/fa_common.hpp dist/
+          @'
+          """Compare exact FP16 forward tiles against installed v2. Run from portable root."""
+          import ctypes
+          import math
+          import os
+          import statistics
+          import sys
+          from pathlib import Path
+          import torch
+          
+          ROOT = Path.cwd()
+          V2 = ROOT / "test_packages/fable_forward_gfx1030_v2/fable_forward_gfx1030_v2.dll"
+          V4 = Path(sys.argv[1]) if len(sys.argv)>1 else ROOT / "test_packages/fable_forward_gfx1030_tile_v4/fable_forward_gfx1030_tile_v4.dll"
+          assert torch.version.hip and torch.cuda.is_available(), "ROCm GPU required"
+          assert torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]=="gfx1030", "gfx1030 required"
+          torch.cuda.set_device(0)
+          dirs=[]
+          for rel in ("python_embeded/Lib/site-packages/_rocm_sdk_core/bin",
+                      "python_embeded/Lib/site-packages/_rocm_sdk_libraries/bin",
+                      "python_embeded/Lib/site-packages/torch/lib"):
+              p = ROOT/rel
+              if p.is_dir():
+                  dirs.append(os.add_dll_directory(str(p.resolve())))
+          for p in (V2,V4):
+              if not p.is_file():
+                  raise FileNotFoundError(p)
+          dll2=ctypes.CDLL(str(V2.resolve()))
+          dll4=ctypes.CDLL(str(V4.resolve()))
+          f2=dll2.fable_forward_fp16_v2
+          f4=dll4.fable_forward_fp16_tile_v4
+          args=[ctypes.c_void_p]*4+[ctypes.c_int]*10+[ctypes.c_float,ctypes.c_void_p]
+          f2.argtypes=args
+          f4.argtypes=args+[ctypes.c_int]
+          f2.restype=f4.restype=ctypes.c_int
+          TILES={-1:"v2 existing",0:"128x64",1:"96x64",2:"64x96",3:"64x64",4:"64x32"}
+          enabled=set(TILES)
+          
+          def rand(B,S,H):
+              return torch.randn(B,S,H,128,device="cuda",dtype=torch.float16)
+          
+          def call(idx,q,k,v,out):
+              B,S,H,D=q.shape
+              R=k.shape[1]
+              assert q.is_contiguous() and k.is_contiguous() and v.is_contiguous() and out.is_contiguous()
+              a=(q.data_ptr(),k.data_ptr(),v.data_ptr(),out.data_ptr(),
+                 S,R,H,H,D,B,0,0,0,0,1/math.sqrt(D),torch.cuda.current_stream().cuda_stream)
+              status=f2(*a) if idx==-1 else f4(*a,idx)
+              if status:
+                  raise RuntimeError(f"{TILES[idx]} launch status {status}")
+          
+          def reference(q,k,v,rows):
+              qf=q.index_select(1,rows).transpose(1,2).float()
+              kf=k.transpose(1,2).float()
+              vf=v.transpose(1,2).float()
+              return ((qf @ kf.transpose(-2,-1) / math.sqrt(128)).softmax(-1) @ vf).transpose(1,2)
+          
+          def check(idx,out,base,ro,rows):
+              if not torch.isfinite(out).all().item():
+                  raise AssertionError("nonfinite output")
+              # FP16 reduction order differs with tile geometry; do not expect bit identity.
+              err=(out.float()-base.float()).abs()
+              print(f"  {TILES[idx]} max_vs_v2={err.max().item():.6g} mean_vs_v2={err.mean().item():.6g}",flush=True)
+              torch.testing.assert_close(out.float(),base.float(),atol=.003,rtol=.015)
+              torch.testing.assert_close(out.index_select(1,rows).float(),ro,atol=.008,rtol=.015)
+          
+          @torch.inference_mode()
+          def test(B,S,R,H,timing):
+              print(f"\nCASE B={B}, Q={S}, KV={R}, H={H}, D=128",flush=True)
+              q,k,v=rand(B,S,H),rand(B,R,H),rand(B,R,H)
+              base=torch.empty_like(q)
+              out=torch.empty_like(q)
+              rows=torch.linspace(0,S-1,min(S,32),device="cuda").long()
+              ro=reference(q,k,v,rows)
+              call(-1,q,k,v,base)
+              torch.cuda.synchronize()
+              check(-1,base,base,ro,rows)
+              for idx in list(TILES)[1:]:
+                  if idx not in enabled:
+                      continue
+                  call(idx,q,k,v,out)
+                  torch.cuda.synchronize()
+                  try:
+                      check(idx,out,base,ro,rows)
+                  except AssertionError as e:
+                      print(f"REJECT {TILES[idx]}: {e}",flush=True)
+                      enabled.remove(idx)
+              if not timing:
+                  return
+              results={idx:[] for idx in TILES if idx in enabled}
+              order=list(results)
+              for idx in order: # warm-up, not timed
+                  call(idx,q,k,v,base if idx==-1 else out)
+              torch.cuda.synchronize()
+              for rnd in range(3):
+                  # Interleave; rotate order to avoid giving one variant all early/late trials.
+                  for idx in order[rnd%len(order):]+order[:rnd%len(order)]:
+                      start,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+                      start.record()
+                      for _ in range(3):
+                          call(idx,q,k,v,base if idx==-1 else out)
+                      end.record()
+                      torch.cuda.synchronize()
+                      results[idx].append(start.elapsed_time(end)/3)
+              med={idx:statistics.median(ts) for idx,ts in results.items()}
+              for idx,ms in med.items():
+                  tf=4*B*S*R*H*128/(ms*1e9)
+                  print(f"  {TILES[idx]:12s} {ms:8.3f} ms | {tf:5.2f} TFLOPS | {med[-1]/ms:.3f}x v2 | range {min(results[idx]):.3f}-{max(results[idx]):.3f} ms",flush=True)
+              best=min(med,key=med.get)
+              print(f"WINNER: {TILES[best]} ({med[best]:.3f} ms)",flush=True)
+          
+          if __name__=="__main__":
+              torch.manual_seed(274)
+              print("Torch:",torch.__version__,"HIP:",torch.version.hip,"GPU:",torch.cuda.get_device_name(0))
+              test(2,127,193,4,False)
+              for R in (512,4070,12186,16242):
+                  test(1,4070,R,16,True)
+              print("SURVIVING:",[TILES[idx] for idx in TILES if idx in enabled])
+              print("COMPLETE -- no ComfyUI files changed")
+          '@ | Set-Content dist/bench_flash_tile_v4.py -Encoding utf8
+          python -m py_compile dist/bench_flash_tile_v4.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item dist/__pycache__ -Recurse -Force
+      - name: Verify target and exported symbol
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          import hashlib, re
+          p = Path('dist/fable_forward_gfx1030_tile_v4.dll')
+          data = p.read_bytes()
+          assert data[:2] == b'MZ'
+          targets = set(re.findall(rb'amdgcn-amd-amdhsa--gfx[0-9a-z]+', data))
+          print('Targets:', sorted(targets))
+          assert b'amdgcn-amd-amdhsa--gfx1030' in targets
+          assert b'fable_forward_fp16_tile_v4' in data
+          print('SHA256:', hashlib.sha256(data).hexdigest())
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload test DLL, benchmark and source attribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: fable-forward-gfx1030-tile-v4-rocm10-windows
+          path: dist/
+          retention-days: 7
