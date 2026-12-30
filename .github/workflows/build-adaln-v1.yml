@@ -1,0 +1,63 @@
+name: Build gfx1030 Anima fused AdaLN v1 (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [gfx1030-anima-adaln-v1]
+    paths: ['.github/workflows/build-adaln-v1.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - name: Validate Python source
+        shell: pwsh
+        run: |
+          python -m py_compile experiments/adaln-v1/adaln_bridge.py experiments/adaln-v1/bench_adaln_v1.py experiments/adaln-v1/rdna2_adaln_experiment.py experiments/adaln-v1/install_adaln_v1.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install ROCm SDK 10.0.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install setuptools wheel packaging
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --no-build-isolation --index-url https://stable.repo.amd.com/rocm/whl-next/ 'rocm==10.0.0' 'rocm-bootstrap==0.3.0' 'rocm-sdk-core==10.0.0' 'rocm-sdk-devel==10.0.0' 'rocm-sdk-libraries==10.0.0' 'rocm-sdk-device-gfx1030==10.0.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rocm-sdk init
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m rocm_sdk path --root
+      - name: Compile fused AdaLN DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC not found' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          & cmd.exe /c ('call "' + $vcvars + '" >nul && set') | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Get-Command hipcc
+          hipcc --offload-arch=gfx1030 -O3 -ffp-contract=off -std=c++17 -Rpass-analysis=kernel-resource-usage -shared experiments/adaln-v1/gfx1030_adaln_v1.hip -o dist/gfx1030_adaln_v1.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path dist/gfx1030_adaln_v1.dll)) { throw 'Missing DLL' }
+          & dumpbin /exports dist/gfx1030_adaln_v1.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item experiments/adaln-v1/*.py,experiments/adaln-v1/*.hip,experiments/adaln-v1/README.md -Destination dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gfx1030_adaln_v1
+          path: dist/
+          if-no-files-found: error
