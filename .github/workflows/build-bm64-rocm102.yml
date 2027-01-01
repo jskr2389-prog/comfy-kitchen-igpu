@@ -1,0 +1,153 @@
+name: Build RX 6900 XT wheel (experimental Attention) [ROCm 10.2.0]
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [gfx1030-rocm102-build-test]
+    paths: ['.github/workflows/build-bm64-rocm102.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      COMFY_KITCHEN_BUILD_HIP: "1"
+      COMFY_HIP_ARCHS: gfx1030
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+
+    steps:
+      - name: Check out upstream release 0.2.45
+        uses: actions/checkout@v4
+        with:
+          repository: LuXuxue/comfy-kitchen-igpu
+          ref: a415f2255f0895fef801ec28767a4db1452ca1e8
+          persist-credentials: false
+
+      - name: Set up Python 3.12.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.10"
+          architecture: x64
+
+      - name: Add experimental tile dispatch (preserve baseline)
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+
+          p = Path("comfy_kitchen/backends/hip/sage_attention/sage_attn_gfx103x.hip")
+          s = p.read_text(encoding="utf-8")
+          anchor = "    constexpr int BM = 128;\n"
+          replacement = r'''    constexpr int BM = 128;
+
+              // Experimental dispatch: restrict new configurations to packed-Q,
+              // non-causal, unmasked D128 FP16 attention. Baseline stays untouched.
+              if constexpr (!CAUSAL) {
+                  if (head_dim == 128 && !inq && !out_bf &&
+                      c.mask_mode == sageattn_gfx10::MaskMode::kNone) {
+                      static const std::string variant = []() {
+                          const char* raw = std::getenv("CK_GFX1030_ATTN_VARIANT");
+                          std::string v = raw ? raw : "baseline";
+                          if (v != "baseline" && v != "bn32" && v != "tm4" &&
+                              v != "tm16" && v != "bm64") {
+                              throw std::runtime_error("Unknown CK_GFX1030_ATTN_VARIANT: " + v);
+                          }
+                          std::fprintf(stderr, "[ck-gfx1030-experiment] Attention variant: %s\n", v.c_str());
+                          return v;
+                      }();
+                      if (variant == "bn32") {
+                          launch_attn<128, false, 32, 128, 8, __half, false,
+                                      sageattn_gfx10::MaskMode::kNone, 0>(c);
+                          return;
+                      }
+                      if (variant == "tm4") {
+                          launch_attn<128, false, 16, 128, 4, __half, false,
+                                      sageattn_gfx10::MaskMode::kNone, 0>(c);
+                          return;
+                      }
+                      if (variant == "tm16") {
+                          launch_attn<128, false, 16, 128, 16, __half, false,
+                                      sageattn_gfx10::MaskMode::kNone, 0>(c);
+                          return;
+                      }
+                      if (variant == "bm64") {
+                          AttnLaunchCtx adjusted = c;
+                          adjusted.block = dim3(64);
+                          adjusted.grid.x = static_cast<unsigned>((c.ops.qo_len + 63) / 64);
+                          launch_attn<128, false, 16, 64, 8, __half, false,
+                                      sageattn_gfx10::MaskMode::kNone, 0>(adjusted);
+                          return;
+                      }
+                  }
+              }
+          '''
+          include = "#include <cstdlib>"
+          assert s.count(anchor) == 1, "Unexpected upstream launch dispatcher"
+          assert s.count(include) == 1, "Unexpected upstream includes"
+          s = s.replace(anchor, replacement, 1).replace(include, include + "\n#include <cstdio>", 1)
+          p.write_text(s, encoding="utf-8")
+          print("Added experimental D128 FP16 variants: baseline, bn32, tm4, tm16, bm64")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install build tools
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install setuptools wheel "nanobind>=2.0.0" ninja "cmake==3.27.9" packaging
+
+      - name: Install ROCm 10.2.0 SDK for gfx1030
+        shell: pwsh
+        run: |
+          python -m pip install --no-build-isolation --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm==10.2.0" "rocm-bootstrap==0.3.0" "rocm-sdk-core==10.2.0" "rocm-sdk-devel==10.2.0" "rocm-sdk-libraries==10.2.0" "rocm-sdk-device-gfx1030==10.2.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rocm-sdk init
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m rocm_sdk path --root
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import importlib.metadata as m; assert all(m.version(p)=='10.2.0' for p in ('rocm','rocm-sdk-core','rocm-sdk-devel','rocm-sdk-libraries','rocm-sdk-device-gfx1030')); print('ROCm 10.2 SDK verified')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build HIP-only wheel
+        shell: pwsh
+        run: |
+          python setup.py bdist_wheel --no-cuda --hip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify gfx1030 code objects in the wheel
+        shell: pwsh
+        run: |
+          @'
+          import hashlib
+          import re
+          import zipfile
+          from pathlib import Path
+
+          wheels = list(Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected one wheel, found: {wheels}"
+          wheel = wheels[0]
+          assert wheel.name.endswith("-cp312-abi3-win_amd64.whl"), wheel.name
+          with zipfile.ZipFile(wheel) as z:
+              hip = [n for n in z.namelist() if n.startswith("comfy_kitchen/backends/hip/") and n.endswith(".pyd")]
+              assert hip, "Missing HIP extension"
+              targets = set()
+              for n in hip:
+                  targets.update(re.findall(rb"amdgcn-amd-amdhsa--gfx[0-9a-z]+", z.read(n)))
+              print("HIP targets:", sorted(x.decode() for x in targets))
+              assert b"amdgcn-amd-amdhsa--gfx1030" in targets, "gfx1030 code object not found"
+              assert any(b"[ck-gfx1030-experiment]" in z.read(n) for n in hip), "Experimental dispatch missing"
+          print("Wheel:", wheel.name)
+          print("SHA256:", hashlib.sha256(wheel.read_bytes()).hexdigest())
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: comfy-kitchen-0.2.45-gfx1030-attn-experimental-rocm102-windows
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,125 @@
+name: Build gfx1030 FlashAttention universal FP16 test (Windows) [ROCm 10.2.0]
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [gfx1030-rocm102-build-test]
+    paths: ['.github/workflows/build-flash-v2-rocm102.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 50
+    steps:
+      - name: Check out pinned FlashAttention RDNA2 source
+        uses: actions/checkout@v4
+        with:
+          repository: 2kiss/flash-attention-rdna2
+          ref: 28ff81534f33d8ee6a7f8702f079d053130ceef5
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - name: Install ROCm SDK 10.2.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install setuptools wheel packaging
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --no-build-isolation --index-url https://stable.repo.amd.com/rocm/whl-next/ 'rocm==10.2.0' 'rocm-bootstrap==0.3.0' 'rocm-sdk-core==10.2.0' 'rocm-sdk-devel==10.2.0' 'rocm-sdk-libraries==10.2.0' 'rocm-sdk-device-gfx1030==10.2.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rocm-sdk init
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m rocm_sdk path --root
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import importlib.metadata as m; assert all(m.version(p)=='10.2.0' for p in ('rocm','rocm-sdk-core','rocm-sdk-devel','rocm-sdk-libraries','rocm-sdk-device-gfx1030')); print('ROCm 10.2 SDK verified')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build universal FP16 forward DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC not found' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          & cmd.exe /c ('call "' + $vcvars + '" >nul && set') | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'MSVC environment setup failed' }
+          @'
+          // Isolated FP16 C ABI for the Apache-2.0 upstream forward kernel.
+          // Upstream: 2kiss/flash-attention-rdna2 @ 28ff81534f33d8ee6a7f8702f079d053130ceef5.
+          // Dense noncausal inference. Layout 0=NHD, 1=HND; all buffers contiguous.
+          #include "fa_forward.hip"
+          static bool supported_hd(int d) {
+              switch(d) {
+                case 16: case 32: case 48: case 64: case 80: case 96:
+                case 112: case 128: case 160: case 192: case 224: case 256: return true;
+                default: return false;
+              }
+          }
+          static Strides dense_strides(int s, int h, int d, int layout) {
+              const long long b=(long long)s*h*d;
+              return layout==0 ? Strides{b,d,(long long)h*d} : Strides{b,(long long)s*d,d};
+          }
+          static bool aligned16(const void* p) {
+              return p && (reinterpret_cast<unsigned long long>(p)&15ULL)==0;
+          }
+          extern "C" __declspec(dllexport) int fable_forward_fp16_v2(
+              const void* q, const void* k, const void* v, void* o,
+              int sq, int sk, int hq, int hk, int hd, int batch,
+              int q_layout, int k_layout, int v_layout, int o_layout,
+              float scale, void* stream) {
+              if (!aligned16(q) || !aligned16(k) || !aligned16(v) || !aligned16(o) ||
+                  sq<=0 || sk<=0 || sq>131072 || sk>131072 || hq<=0 || hq>128 ||
+                  hk<=0 || hk>hq || hq%hk || batch<=0 || batch>64 || !supported_hd(hd) ||
+                  q_layout<0 || q_layout>1 || k_layout<0 || k_layout>1 ||
+                  v_layout<0 || v_layout>1 || o_layout<0 || o_layout>1 || !(scale>0.0f))
+                  return static_cast<int>(hipErrorInvalidValue);
+              FwdParams p{};
+              p.Q=q; p.K=k; p.V=v; p.O=o; p.LSE=nullptr;
+              p.sQ=dense_strides(sq,hq,hd,q_layout);
+              p.sK=dense_strides(sk,hk,hd,k_layout);
+              p.sV=dense_strides(sk,hk,hd,v_layout);
+              p.sO=dense_strides(sq,hq,hd,o_layout);
+              p.SQ=sq; p.SK=sk; p.HD=hd; p.NH=hq; p.gqa=hq/hk;
+              p.scale=scale; p.win_left=-1; p.win_right=-1; p.batch=batch;
+              fa_forward_launch(p,FA_F16,reinterpret_cast<hipStream_t>(stream));
+              return static_cast<int>(hipGetLastError());
+          }
+          '@ | Set-Content kernels/fable_forward_bridge.hip -Encoding utf8
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Get-Command hipcc
+          hipcc --offload-arch=gfx1030 -O3 -ffast-math -std=c++17 -shared kernels/fable_forward_bridge.hip -o dist/fable_forward_gfx1030_v2.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path dist/fable_forward_gfx1030_v2.dll)) { throw 'Missing DLL' }
+          Copy-Item LICENSE dist/LICENSE
+          Copy-Item README.md dist/UPSTREAM_README.md
+          Copy-Item kernels/fable_forward_bridge.hip,kernels/fa_forward.hip,kernels/fa_common.hpp dist/
+      - name: Verify target and exported symbol
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          import hashlib, re
+          p = Path('dist/fable_forward_gfx1030_v2.dll')
+          data = p.read_bytes()
+          assert data[:2] == b'MZ'
+          targets = set(re.findall(rb'amdgcn-amd-amdhsa--gfx[0-9a-z]+', data))
+          print('Targets:', sorted(targets))
+          assert b'amdgcn-amd-amdhsa--gfx1030' in targets
+          assert b'fable_forward_fp16_v2' in data
+          print('SHA256:', hashlib.sha256(data).hexdigest())
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload test DLL and source attribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: fable-forward-gfx1030-v2-rocm102-windows
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
